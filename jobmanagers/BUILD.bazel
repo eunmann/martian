@@ -51,9 +51,15 @@ py_library(
     srcs = ["slurm_queue.py"],
 )
 
+py_library(
+    name = "awsbatch_queue",
+    srcs = ["awsbatch_queue.py"],
+)
+
 filegroup(
     name = "queue_checks",
     srcs = [
+        ":awsbatch_queue",
         ":sge_queue",
         ":slurm_queue",
     ],
