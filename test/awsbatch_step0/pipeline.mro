@@ -1,0 +1,43 @@
+# Step 0 hello-world pipeline for exercising the awsbatch jobmode locally.
+# Two stages so we can see a chunk submitted, completed, and a second stage
+# consume its output -- proving the full submit -> poll -> complete loop.
+
+stage HELLO(
+    in  string name,
+    out string greeting,
+    src py     "stages/hello",
+) using (
+    mem_gb = 1,
+    threads = 1,
+)
+
+stage SHOUT(
+    in  string greeting,
+    out string loud,
+    src py     "stages/shout",
+) using (
+    mem_gb = 1,
+    threads = 1,
+)
+
+pipeline HELLO_BATCH(
+    in  string name,
+    out string loud,
+)
+{
+    call HELLO(
+        name = self.name,
+    )
+
+    call SHOUT(
+        greeting = HELLO.greeting,
+    )
+
+    return (
+        loud = SHOUT.loud,
+    )
+}
+
+call HELLO_BATCH(
+    name = "AWS Batch",
+)

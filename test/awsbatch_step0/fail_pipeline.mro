@@ -1,0 +1,11 @@
+stage BOOM(
+    in  string name,
+    out string x,
+    src py     "stages/boom",
+) using (
+    mem_gb = 1,
+    threads = 1,
+)
+call BOOM(
+    name = "x",
+)

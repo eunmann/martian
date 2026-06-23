@@ -1,0 +1,18 @@
+# Test #4a: a request that is INVALID for raw Fargate. mem_gb=1 + threads=1
+# renders to 1 vCPU / 1024 MiB, which Fargate rejects (1 vCPU needs >= 2048).
+# The template's snap_fargate shim must round it UP to 1 vCPU / 2048 MiB so the
+# job submits and runs. Proves MRP's scheduler-agnostic planner can emit invalid
+# requests, and that the shim corrects them.
+
+stage HELLO(
+    in  string name,
+    out string greeting,
+    src py     "stages/hello",
+) using (
+    mem_gb  = 1,
+    threads = 1,
+)
+
+call HELLO(
+    name = "small-combo",
+)

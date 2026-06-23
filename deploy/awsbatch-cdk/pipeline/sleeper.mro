@@ -1,0 +1,16 @@
+# Test #2: hard-death recovery. SLEEP runs long enough that we can terminate
+# its Batch job mid-run (simulating a Spot reclaim). mrp's queue check should
+# notice the job vanished and retry; the retried job runs to completion.
+
+stage SLEEP(
+    in  int  seconds,
+    out bool done,
+    src py   "stages/sleeper",
+) using (
+    mem_gb  = 2,
+    threads = 1,
+)
+
+call SLEEP(
+    seconds = 150,
+)

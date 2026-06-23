@@ -1,0 +1,58 @@
+# Local validation of awsbatch_ec2 per-stage routing via `special` +
+# MRO_JOBRESOURCES. Three stages, identical code, different routing:
+#   CPU      - no special      -> default (cpu/spot) queue
+#   ONDEMAND - special "od"    -> on-demand queue
+#   GPU      - special "train" -> gpu on-demand queue + GPU job def + GPU req
+# Run with: MRO_JOBRESOURCES="od:ondemand;train:gpu=1,ondemand"
+
+stage CPU(
+    in  string name,
+    out string greeting,
+    src py     "stages/hello",
+) using (
+    mem_gb  = 2,
+    threads = 1,
+)
+
+stage ONDEMAND(
+    in  string name,
+    out string greeting,
+    src py     "stages/hello",
+) using (
+    mem_gb  = 2,
+    threads = 1,
+    special = "od",
+)
+
+stage GPU(
+    in  string name,
+    out string greeting,
+    src py     "stages/hello",
+) using (
+    mem_gb  = 4,
+    threads = 4,
+    special = "train",
+)
+
+pipeline ROUTING(
+    in  string name,
+    out string greeting,
+)
+{
+    call CPU(
+        name = self.name,
+    )
+    call ONDEMAND(
+        name = self.name,
+    )
+    call GPU(
+        name = self.name,
+    )
+    return (
+        greeting = CPU.greeting,
+    )
+}
+
+call ROUTING(
+    name = "route",
+)

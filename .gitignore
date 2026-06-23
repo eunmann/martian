@@ -10,3 +10,9 @@ coverage.out
 coverage.html
 /.vscode/
 *.pprof
+
+# AWS CDK
+cdk.out/
+deploy/awsbatch-cdk/cdk.out/
+deploy/awsbatch-cdk/awsbatch-cdk
+deploy/awsbatch-cdk/cdk.context.json

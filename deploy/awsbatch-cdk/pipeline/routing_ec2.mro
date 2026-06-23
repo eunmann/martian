@@ -1,0 +1,45 @@
+# Real EC2-Batch routing test: two stages routed to different queues.
+#   CPU      - no special   -> default queue (cpu spot)
+#   ONDEMAND - special "od"  -> on-demand queue
+# Run with the awsbatch_ec2 jobmode and MRO_JOBRESOURCES="od:ondemand".
+# (GPU routing is validated by `cdk synth` + the local fake test; a real GPU run
+# needs a G/P-family vCPU quota increase on the account.)
+
+stage CPU(
+    in  string name,
+    out string greeting,
+    src py     "stages/hello",
+) using (
+    mem_gb  = 2,
+    threads = 1,
+)
+
+stage ONDEMAND(
+    in  string name,
+    out string greeting,
+    src py     "stages/hello",
+) using (
+    mem_gb  = 2,
+    threads = 1,
+    special = "od",
+)
+
+pipeline ROUTE(
+    in  string name,
+    out string greeting,
+)
+{
+    call CPU(
+        name = self.name,
+    )
+    call ONDEMAND(
+        name = self.name,
+    )
+    return (
+        greeting = CPU.greeting,
+    )
+}
+
+call ROUTE(
+    name = "ec2",
+)

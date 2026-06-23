@@ -1,0 +1,47 @@
+# Test #1: split/join parallelism + inter-stage file handoff.
+# SUM_SQUARES fans out one chunk per value (concurrent Fargate jobs), each
+# writing a JSON file; the join reads those files and writes a result file;
+# REPORT reads that file. Exercises the core Martian execution model on Batch.
+
+filetype json;
+
+stage SUM_SQUARES(
+    in  float[] values,
+    out json    result,
+    src py      "stages/sum_squares_file",
+) split using (
+    in  float   value,
+    out json    square,
+) using (
+    mem_gb  = 2,
+    threads = 1,
+)
+
+stage REPORT(
+    in  json   result,
+    out string summary,
+    src py     "stages/report",
+) using (
+    mem_gb  = 2,
+    threads = 1,
+)
+
+pipeline SQUARES(
+    in  float[] values,
+    out string  summary,
+)
+{
+    call SUM_SQUARES(
+        values = self.values,
+    )
+    call REPORT(
+        result = SUM_SQUARES.result,
+    )
+    return (
+        summary = REPORT.summary,
+    )
+}
+
+call SQUARES(
+    values = [1.0, 2.0, 3.0, 4.0, 5.0],
+)

@@ -1,0 +1,15 @@
+# Test #4b: multi-threaded stage. threads=2 -> 2 vCPU; mem_gb=4 -> 4096 MiB
+# (a valid Fargate combo). Confirms threads -> vCPU mapping works end to end.
+
+stage HELLO(
+    in  string name,
+    out string greeting,
+    src py     "stages/hello",
+) using (
+    mem_gb  = 4,
+    threads = 2,
+)
+
+call HELLO(
+    name = "multi-thread",
+)

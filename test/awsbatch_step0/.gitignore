@@ -1,0 +1,14 @@
+# Local run scratch (not source): pipestance dirs, the fake-aws symlink dir,
+# fake-batch state, and logs.
+HELLO_BATCH_*/
+BOOM_fail/
+ROUTING/
+ROUTE*/
+fakebin/
+.fake_batch/
+.route
+.route.log
+.qcheck.log
+*.log
+.qtest/
+.reprostate/

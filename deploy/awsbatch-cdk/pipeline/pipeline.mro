@@ -1,0 +1,46 @@
+# Minimal two-stage pipeline for a REAL AWS Batch / Fargate run.
+#
+# Resource requests are sized to a VALID Fargate CPU/memory combo: 1 vCPU
+# requires 2-8 GB, so mem_gb=2 + threads=1 -> 1 vCPU / 2048 MiB. A smaller
+# request (e.g. mem_gb=1) would render to 1 vCPU / 1024 MiB, which Fargate
+# rejects, and `aws batch submit-job` would fail. See README "Fargate sizing".
+
+stage HELLO(
+    in  string name,
+    out string greeting,
+    src py     "stages/hello",
+) using (
+    mem_gb  = 2,
+    threads = 1,
+)
+
+stage SHOUT(
+    in  string greeting,
+    out string loud,
+    src py     "stages/shout",
+) using (
+    mem_gb  = 2,
+    threads = 1,
+)
+
+pipeline HELLO_BATCH(
+    in  string name,
+    out string loud,
+)
+{
+    call HELLO(
+        name = self.name,
+    )
+
+    call SHOUT(
+        greeting = HELLO.greeting,
+    )
+
+    return (
+        loud = SHOUT.loud,
+    )
+}
+
+call HELLO_BATCH(
+    name = "AWS Batch",
+)

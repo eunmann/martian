@@ -1,0 +1,12 @@
+{
+  "app": "go run .",
+  "watch": {
+    "include": ["**"],
+    "exclude": ["README.md", "cdk*.json", "go.mod", "go.sum", "cdk.out", "scripts", "pipeline"]
+  },
+  "context": {
+    "@aws-cdk/aws-iam:minimizePolicies": true,
+    "@aws-cdk/core:checkSecretUsage": true,
+    "@aws-cdk/aws-ec2:launchTemplateDefaultUserData": true
+  }
+}

@@ -1,0 +1,15 @@
+# Test #3: real stage failure. BOOM raises; mrp should surface _errors through
+# the container -> EFS path and exit non-zero (not hang).
+
+stage BOOM(
+    in  string name,
+    out string x,
+    src py     "stages/boom",
+) using (
+    mem_gb  = 2,
+    threads = 1,
+)
+
+call BOOM(
+    name = "x",
+)

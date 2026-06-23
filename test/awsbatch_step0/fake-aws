@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""A minimal fake `aws` CLI that emulates just enough of AWS Batch to exercise
+Martian's awsbatch_fargate/awsbatch_ec2 jobmodes end-to-end on a single machine, with no real AWS.
+
+Supports:
+  aws batch submit-job  ... --container-overrides <json> ... --query jobId --output text
+      -> launches the job's command locally (in the background), records its
+         pid, and prints a fake jobId.
+  aws batch describe-jobs --jobs <id> [<id> ...] --output json
+      -> prints {"jobs": [{"jobId": ..., "status": RUNNING|SUCCEEDED|FAILED}]}
+         based on whether each recorded pid is still alive.
+
+State is one file per job under $FAKE_BATCH_STATE (default ./.fake_batch).
+Only the jobId is ever written to stdout; everything else goes to stderr.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import uuid
+
+STATE_DIR = os.environ.get("FAKE_BATCH_STATE", os.path.abspath(".fake_batch"))
+
+
+def log(msg):
+    # IMPORTANT: never write to stdout/stderr. Martian captures the submit
+    # command's *combined* stdout+stderr (jobmanager_remote.go CombinedOutput)
+    # and only records _jobid if that blob is a single whitespace-free token.
+    # Any stderr chatter here would corrupt jobid capture, exactly like real
+    # `aws` CLI warnings would. Log to a file instead.
+    path = os.environ.get("FAKE_AWS_LOG", os.path.join(STATE_DIR, "fake-aws.log"))
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            f.write("[fake-aws] %s\n" % msg)
+    except OSError:
+        pass
+
+
+def getopt(argv, name):
+    """Returns the single value following --name, or None."""
+    if name in argv:
+        i = argv.index(name)
+        if i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
+def getlist(argv, name):
+    """Returns all tokens following --name up to the next --flag."""
+    if name not in argv:
+        return []
+    out = []
+    for tok in argv[argv.index(name) + 1:]:
+        if tok.startswith("--"):
+            break
+        out.append(tok)
+    return out
+
+
+def submit_job(argv):
+    overrides = json.loads(getopt(argv, "--container-overrides") or "{}")
+    command = overrides.get("command", [])
+    env = dict(os.environ)
+    for kv in overrides.get("environment", []):
+        env[kv["name"]] = kv["value"]
+    if not command:
+        log("submit-job: no command in --container-overrides")
+        return 1
+
+    # Record the routing decisions (queue / job-definition / resourceRequirements)
+    # so tests can assert that per-stage spot/on-demand/GPU routing worked.
+    rr = ",".join(
+        "%s=%s" % (r["type"], r["value"])
+        for r in overrides.get("resourceRequirements", [])
+    )
+    log("ROUTE name=%s queue=%s jobdef=%s rr=[%s]" % (
+        getopt(argv, "--job-name"), getopt(argv, "--job-queue"),
+        getopt(argv, "--job-definition"), rr))
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    job_id = "fake-" + uuid.uuid4().hex[:12]
+    # Simulate an infra hard-death (spot reclaim / OOM): the container vanishes
+    # WITHOUT running the stage, so no _complete / _errors / journal is written.
+    if os.environ.get("MRO_FAKE_HARD_DEATH"):
+        command = ["true"]
+    # Wrap the worker so it writes its exit code to <job_id>.rc on exit;
+    # describe-jobs reads that file rather than a pid (which could be recycled).
+    rc_path = os.path.join(STATE_DIR, job_id + ".rc")
+    wrapped = ["bash", "-c", 'd="$1"; shift; "$@"; echo $? > "$d"',
+               "fake-aws", rc_path] + command
+    # start_new_session so the worker outlives this short-lived fake-aws process.
+    proc = subprocess.Popen(wrapped, env=env, start_new_session=True)
+    # Marker that the job exists; holds the wrapper pid for cleanup.
+    with open(os.path.join(STATE_DIR, job_id), "w") as f:
+        f.write(str(proc.pid))
+    log("submit-job %s -> pid %d: %s" % (job_id, proc.pid, " ".join(command)))
+    sys.stdout.write(job_id + "\n")  # the ONLY stdout: Martian parses this as the jobid
+    return 0
+
+
+def describe_jobs(argv):
+    jobs = []
+    for job_id in getlist(argv, "--jobs"):
+        if not os.path.exists(os.path.join(STATE_DIR, job_id)):
+            continue  # unknown job -> omit, treated as finished/aged-out
+        rc_path = os.path.join(STATE_DIR, job_id + ".rc")
+        if os.path.exists(rc_path):
+            try:
+                with open(rc_path) as f:
+                    rc = int(f.read().strip())
+            except (OSError, ValueError):
+                rc = 0
+            status = "SUCCEEDED" if rc == 0 else "FAILED"
+        else:
+            status = "RUNNING"
+        jobs.append({"jobId": job_id, "status": status})
+    sys.stdout.write(json.dumps({"jobs": jobs}) + "\n")
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:2] == ["batch", "submit-job"]:
+        return submit_job(argv)
+    if argv[:2] == ["batch", "describe-jobs"]:
+        return describe_jobs(argv)
+    log("unsupported command: %s" % " ".join(argv))
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
