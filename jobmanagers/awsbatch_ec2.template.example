@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+#
+# =============================================================================
+# Setup Instructions
+# =============================================================================
+#
+# AWS Batch (EC2) job manager for Martian -- the production tier: arbitrary
+# instance sizes (Batch picks best-fit), GPUs, and per-stage routing to spot vs
+# on-demand (and cpu vs gpu) queues. Configured through environment variables;
+# no editing of this file is required.
+#
+# 1. Ensure a shared POSIX filesystem (EFS/FSx) is mounted at the SAME absolute
+#    path on the head node and inside every Batch container, with the Martian
+#    install, the pipeline, and the pipestance output all on it (Martian
+#    coordinates through files, so all nodes must see identical paths).
+#
+# 2. Provision the queues/job-definitions you need and export the matching env
+#    vars before running mrp (names or ARNs). Specialized vars fall back to the
+#    defaults, so set only the ones you actually use:
+#       MRO_BATCH_QUEUE          default queue (typically CPU + spot)  [required]
+#       MRO_BATCH_JOBDEF         default job definition                [required]
+#       MRO_BATCH_QUEUE_OD       CPU on-demand queue
+#       MRO_BATCH_QUEUE_GPU      GPU spot queue
+#       MRO_BATCH_QUEUE_GPU_OD   GPU on-demand queue
+#       MRO_BATCH_JOBDEF_GPU     GPU job definition (else MRO_BATCH_JOBDEF)
+#    Ensure the `aws` CLI is on PATH with credentials (an IAM instance role is
+#    simplest).
+#
+# 3. Route stages with Martian "special resources". A stage opts in with
+#    `using (special = "NAME")` (or a chunk sets `__special` in split()), and you
+#    launch mrp with a mapping (semicolon-separated NAME:VALUE; VALUE is
+#    comma-separated, shell-safe tokens), e.g.:
+#       MRO_JOBRESOURCES="train:gpu=1,ondemand;big:ondemand"
+#    Tokens understood:
+#       gpu=N         request N GPUs (-> GPU queue + GPU job definition)
+#       gpu           same as gpu=1
+#       ondemand      route to the on-demand queue (avoid spot interruption)
+#       spot          route to spot (the default; provided for symmetry)
+#       queue=NAME    route to $MRO_BATCH_QUEUE_<NAME> (escape hatch for any
+#                     queue you provision, e.g. queue=highmem)
+#       image=NAME    use job definition $MRO_BATCH_JOBDEF_<NAME>. Batch cannot
+#       jobdef=NAME   override the container image at submit, so the image (and
+#                     thus its CUDA / toolchain version) is selected by routing
+#                     to a pre-registered job definition. (image= and jobdef=
+#                     are aliases.)
+#    NAME is upper-cased with non-alphanumerics -> '_' for the env lookup
+#    (queue=gpu-a100 -> $MRO_BATCH_QUEUE_GPU_A100). No `special` => the default
+#    (typically cpu/spot) queue + default job definition.
+#
+#    To keep a critical stage (e.g. GPU model training) off spot, route it to an
+#    on-demand queue; everything else can use cheap spot (Martian retries spot
+#    reclaims, though detection adds a few minutes -- so prefer on-demand for
+#    short/critical stages).
+#
+# Tip: rather than exporting the MRO_BATCH_* vars by hand each run, keep them in
+# a file and `source` it, e.g. batch-env.sh:
+#       export MRO_BATCH_QUEUE=...   MRO_BATCH_JOBDEF=...
+#       export MRO_BATCH_QUEUE_GPU=... MRO_BATCH_JOBDEF_GPU=...
+#       export MRO_JOBRESOURCES="train:gpu=1,ondemand;big:queue=highmem"
+#
+# 4. Change the filename of awsbatch_ec2.template.example to
+#    awsbatch_ec2.template, then run with --jobmode=awsbatch_ec2.
+#
+# =============================================================================
+# Template
+# =============================================================================
+#
+# Self-dispatching: Martian runs this on the head to SUBMIT; the Batch container
+# re-runs the same _jobscript to EXECUTE, switched by MARTIAN_BATCH_WORKER. The
+# mapped resources value is substituted into RES_SPEC below.
+#
+# NOTE: Martian renders by blind string substitution; keep MRO placeholder
+# tokens out of comments (a real token in a comment would be substituted or its
+# whole line deleted). The submit command must print ONLY the jobId on success.
+#
+set -euo pipefail
+
+if [ -z "${MARTIAN_BATCH_WORKER:-}" ]; then
+    JOB_NAME=$(printf '%s' "__MRO_JOB_NAME__" | tr -c 'A-Za-z0-9_-' '_' | cut -c1-128)
+    WORKDIR=__MRO_JOB_WORKDIR__
+    THREADS=__MRO_THREADS__
+    MEM_MB=__MRO_MEM_MB__
+
+    # Per-stage routing hints. Empty unless the stage set a `special` mapped via
+    # MRO_JOBRESOURCES. The first (token-free) line is the default and survives
+    # Martian's removal of the second line when the value is empty.
+    RES_SPEC=""
+    RES_SPEC="__MRO_RESOURCES__"
+
+    GPUS=0        # gpu=N | gpu     -> N GPUs (default 0 = CPU)
+    ONDEMAND=0    # ondemand | spot -> capacity (default 0 = spot)
+    QNAME=""      # queue=NAME      -> explicit queue (overrides derivation)
+    JDNAME=""     # image=NAME | jobdef=NAME -> explicit job definition
+    IFS=',' read -ra _toks <<< "$RES_SPEC"
+    for t in "${_toks[@]:-}"; do
+        case "$t" in
+            gpu=*)    GPUS="${t#gpu=}" ;;
+            gpu)      GPUS=1 ;;
+            ondemand) ONDEMAND=1 ;;
+            spot)     ONDEMAND=0 ;;
+            queue=*)  QNAME="${t#queue=}" ;;
+            image=*)  JDNAME="${t#image=}" ;;
+            jobdef=*) JDNAME="${t#jobdef=}" ;;
+        esac
+    done
+
+    # GPUS must be a plain integer (it feeds the integer tests and the GPU
+    # resourceRequirement below); reject anything else.
+    case "$GPUS" in
+        '' | *[!0-9]*)
+            echo "awsbatch_ec2: invalid GPU count '$GPUS' in resources '$RES_SPEC'" >&2
+            exit 1 ;;
+    esac
+
+    # Resolve <PREFIX>_<NAME> from the environment, falling back to a default.
+    # NAME is upper-cased with non-alphanumerics mapped to '_', so
+    # queue=gpu-a100 -> $MRO_BATCH_QUEUE_GPU_A100 (escape hatch for any queue or
+    # job definition you provision, without changing this template).
+    envby() {
+        local prefix=$1 name=$2 default=$3 key var
+        key=${name^^}; key=${key//[^A-Z0-9_]/_}
+        var="${prefix}_${key}"
+        printf '%s' "${!var:-$default}"
+    }
+
+    # Queue: explicit queue= wins; otherwise derive from gpu + spot/on-demand.
+    if [ -n "$QNAME" ]; then
+        QUEUE=$(envby MRO_BATCH_QUEUE "$QNAME" "$MRO_BATCH_QUEUE")
+    elif [ "$GPUS" -gt 0 ] && [ "$ONDEMAND" -eq 1 ]; then
+        QUEUE="${MRO_BATCH_QUEUE_GPU_OD:-${MRO_BATCH_QUEUE_GPU:-$MRO_BATCH_QUEUE}}"
+    elif [ "$GPUS" -gt 0 ]; then
+        QUEUE="${MRO_BATCH_QUEUE_GPU:-$MRO_BATCH_QUEUE}"
+    elif [ "$ONDEMAND" -eq 1 ]; then
+        QUEUE="${MRO_BATCH_QUEUE_OD:-$MRO_BATCH_QUEUE}"
+    else
+        QUEUE="$MRO_BATCH_QUEUE"
+    fi
+
+    # Job definition (== container image + its CUDA/toolchain, since Batch cannot
+    # override the image at submit time): explicit image=/jobdef= wins; otherwise
+    # GPU stages use the GPU job def.
+    if [ -n "$JDNAME" ]; then
+        JOBDEF=$(envby MRO_BATCH_JOBDEF "$JDNAME" "$MRO_BATCH_JOBDEF")
+    elif [ "$GPUS" -gt 0 ]; then
+        JOBDEF="${MRO_BATCH_JOBDEF_GPU:-$MRO_BATCH_JOBDEF}"
+    else
+        JOBDEF="$MRO_BATCH_JOBDEF"
+    fi
+
+    # resourceRequirements: VCPU + MEMORY always; GPU when requested. EC2 Batch
+    # takes these raw (no Fargate combo grid) and finds a fitting instance.
+    RR="{\"type\":\"VCPU\",\"value\":\"$THREADS\"},{\"type\":\"MEMORY\",\"value\":\"$MEM_MB\"}"
+    if [ "$GPUS" -gt 0 ]; then
+        RR="$RR,{\"type\":\"GPU\",\"value\":\"$GPUS\"}"
+    fi
+
+    JOBSCRIPT="$(dirname "$WORKDIR")/_jobscript"
+    # JSON-escape the path (backslash, then double-quote) before embedding it.
+    JS=${JOBSCRIPT//\\/\\\\}; JS=${JS//\"/\\\"}
+    OVERRIDES="{\"command\":[\"bash\",\"$JS\"],\"environment\":[{\"name\":\"MARTIAN_BATCH_WORKER\",\"value\":\"1\"}],\"resourceRequirements\":[$RR]}"
+
+    ERRF=$(mktemp)
+    trap 'rm -f "$ERRF"' EXIT
+    if JOBID=$(aws batch submit-job \
+            --job-name "$JOB_NAME" \
+            --job-queue "$QUEUE" \
+            --job-definition "$JOBDEF" \
+            --container-overrides "$OVERRIDES" \
+            --query jobId --output text 2>"$ERRF"); then
+        printf '%s' "$JOBID"
+    else
+        rc=$?
+        echo "aws batch submit-job failed (exit $rc):" >&2
+        cat "$ERRF" >&2
+        exit "$rc"
+    fi
+else
+    __MRO_CMD__ > __MRO_STDOUT__ 2> __MRO_STDERR__
+fi

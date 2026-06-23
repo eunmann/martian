@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+#
+# AWS Batch (EC2) job manager for Martian. See awsbatch_ec2.template.example for
+# setup, the MRO_BATCH_* environment variables, and per-stage routing.
+#
+# Same self-dispatching design as awsbatch_fargate.template, but for EC2-backed
+# Batch: no Fargate vCPU/memory combo shim (EC2 takes raw values and bin-packs
+# onto best-fit instances), plus GPU support and per-stage routing to spot vs
+# on-demand (and cpu vs gpu) queues via Martian's "special resources" -- a stage
+# sets `using (special = "NAME")` and mrp is launched with
+# MRO_JOBRESOURCES="NAME:VALUE;..." whose VALUE (comma-separated tokens such as
+# gpu=N | gpu | ondemand) is substituted into RES_SPEC below.
+#
+# NOTE: Martian renders by blind string substitution; keep MRO placeholder
+# tokens out of comments (a real token in a comment would be substituted or its
+# whole line deleted). The submit command must print ONLY the jobId on success.
+#
+set -euo pipefail
+
+if [ -z "${MARTIAN_BATCH_WORKER:-}" ]; then
+    JOB_NAME=$(printf '%s' "__MRO_JOB_NAME__" | tr -c 'A-Za-z0-9_-' '_' | cut -c1-128)
+    WORKDIR=__MRO_JOB_WORKDIR__
+    THREADS=__MRO_THREADS__
+    MEM_MB=__MRO_MEM_MB__
+
+    # Per-stage routing hints. Empty unless the stage set a `special` mapped via
+    # MRO_JOBRESOURCES. The first (token-free) line is the default and survives
+    # Martian's removal of the second line when the value is empty.
+    RES_SPEC=""
+    RES_SPEC="__MRO_RESOURCES__"
+
+    GPUS=0        # gpu=N | gpu     -> N GPUs (default 0 = CPU)
+    ONDEMAND=0    # ondemand | spot -> capacity (default 0 = spot)
+    QNAME=""      # queue=NAME      -> explicit queue (overrides derivation)
+    JDNAME=""     # image=NAME | jobdef=NAME -> explicit job definition
+    IFS=',' read -ra _toks <<< "$RES_SPEC"
+    for t in "${_toks[@]:-}"; do
+        case "$t" in
+            gpu=*)    GPUS="${t#gpu=}" ;;
+            gpu)      GPUS=1 ;;
+            ondemand) ONDEMAND=1 ;;
+            spot)     ONDEMAND=0 ;;
+            queue=*)  QNAME="${t#queue=}" ;;
+            image=*)  JDNAME="${t#image=}" ;;
+            jobdef=*) JDNAME="${t#jobdef=}" ;;
+        esac
+    done
+
+    # GPUS must be a plain integer (it feeds the integer tests and the GPU
+    # resourceRequirement below); reject anything else.
+    case "$GPUS" in
+        '' | *[!0-9]*)
+            echo "awsbatch_ec2: invalid GPU count '$GPUS' in resources '$RES_SPEC'" >&2
+            exit 1 ;;
+    esac
+
+    # Resolve <PREFIX>_<NAME> from the environment, falling back to a default.
+    # NAME is upper-cased with non-alphanumerics mapped to '_', so
+    # queue=gpu-a100 -> $MRO_BATCH_QUEUE_GPU_A100 (escape hatch for any queue or
+    # job definition you provision, without changing this template).
+    envby() {
+        local prefix=$1 name=$2 default=$3 key var
+        key=${name^^}; key=${key//[^A-Z0-9_]/_}
+        var="${prefix}_${key}"
+        printf '%s' "${!var:-$default}"
+    }
+
+    # Queue: explicit queue= wins; otherwise derive from gpu + spot/on-demand.
+    if [ -n "$QNAME" ]; then
+        QUEUE=$(envby MRO_BATCH_QUEUE "$QNAME" "$MRO_BATCH_QUEUE")
+    elif [ "$GPUS" -gt 0 ] && [ "$ONDEMAND" -eq 1 ]; then
+        QUEUE="${MRO_BATCH_QUEUE_GPU_OD:-${MRO_BATCH_QUEUE_GPU:-$MRO_BATCH_QUEUE}}"
+    elif [ "$GPUS" -gt 0 ]; then
+        QUEUE="${MRO_BATCH_QUEUE_GPU:-$MRO_BATCH_QUEUE}"
+    elif [ "$ONDEMAND" -eq 1 ]; then
+        QUEUE="${MRO_BATCH_QUEUE_OD:-$MRO_BATCH_QUEUE}"
+    else
+        QUEUE="$MRO_BATCH_QUEUE"
+    fi
+
+    # Job definition (== container image + its CUDA/toolchain, since Batch cannot
+    # override the image at submit time): explicit image=/jobdef= wins; otherwise
+    # GPU stages use the GPU job def.
+    if [ -n "$JDNAME" ]; then
+        JOBDEF=$(envby MRO_BATCH_JOBDEF "$JDNAME" "$MRO_BATCH_JOBDEF")
+    elif [ "$GPUS" -gt 0 ]; then
+        JOBDEF="${MRO_BATCH_JOBDEF_GPU:-$MRO_BATCH_JOBDEF}"
+    else
+        JOBDEF="$MRO_BATCH_JOBDEF"
+    fi
+
+    # resourceRequirements: VCPU + MEMORY always; GPU when requested. EC2 Batch
+    # takes these raw (no Fargate combo grid) and finds a fitting instance.
+    RR="{\"type\":\"VCPU\",\"value\":\"$THREADS\"},{\"type\":\"MEMORY\",\"value\":\"$MEM_MB\"}"
+    if [ "$GPUS" -gt 0 ]; then
+        RR="$RR,{\"type\":\"GPU\",\"value\":\"$GPUS\"}"
+    fi
+
+    JOBSCRIPT="$(dirname "$WORKDIR")/_jobscript"
+    # JSON-escape the path (backslash, then double-quote) before embedding it.
+    JS=${JOBSCRIPT//\\/\\\\}; JS=${JS//\"/\\\"}
+    OVERRIDES="{\"command\":[\"bash\",\"$JS\"],\"environment\":[{\"name\":\"MARTIAN_BATCH_WORKER\",\"value\":\"1\"}],\"resourceRequirements\":[$RR]}"
+
+    ERRF=$(mktemp)
+    trap 'rm -f "$ERRF"' EXIT
+    if JOBID=$(aws batch submit-job \
+            --job-name "$JOB_NAME" \
+            --job-queue "$QUEUE" \
+            --job-definition "$JOBDEF" \
+            --container-overrides "$OVERRIDES" \
+            --query jobId --output text 2>"$ERRF"); then
+        printf '%s' "$JOBID"
+    else
+        rc=$?
+        echo "aws batch submit-job failed (exit $rc):" >&2
+        cat "$ERRF" >&2
+        exit "$rc"
+    fi
+else
+    __MRO_CMD__ > __MRO_STDOUT__ 2> __MRO_STDERR__
+fi

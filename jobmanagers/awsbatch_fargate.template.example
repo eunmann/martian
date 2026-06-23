@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+#
+# =============================================================================
+# Setup Instructions
+# =============================================================================
+#
+# AWS Batch (Fargate) job manager for Martian. Unlike per-site cluster managers
+# this template needs no editing -- it is configured entirely through environment
+# variables -- so setup is just:
+#
+# 1. Ensure a shared POSIX filesystem (EFS/FSx) is mounted at the SAME absolute
+#    path on the head node and inside the Batch container, and that the Martian
+#    install, the pipeline, and the pipestance output directory all live on it.
+#    Martian coordinates through files, so the head node and every worker must
+#    see identical absolute paths.
+#
+# 2. Before running mrp, export:
+#       MRO_BATCH_QUEUE    AWS Batch job queue (name or ARN)
+#       MRO_BATCH_JOBDEF   AWS Batch job definition (name or ARN)
+#    and ensure the `aws` CLI is on PATH with credentials (an IAM instance role
+#    on the head node is simplest).
+#
+# 3. Change the filename of awsbatch_fargate.template.example to
+#    awsbatch_fargate.template, then run with --jobmode=awsbatch_fargate.
+#
+# Note: Fargate caps out at 16 vCPU / 120 GB and has no GPUs. For larger machines
+# or GPUs, use the awsbatch_ec2 job manager instead.
+#
+# =============================================================================
+# Template
+# =============================================================================
+#
+# Self-dispatching: Martian runs this on the head node (mrp) to SUBMIT the job,
+# and the Batch container re-runs the very same file (which Martian writes to the
+# chunk's metadata dir as _jobscript on the shared filesystem) to EXECUTE the
+# stage. The MARTIAN_BATCH_WORKER env var, injected by the submit call below,
+# selects which half runs.
+#
+# NOTE: Martian renders this file by blind string substitution, so MRO
+# placeholder tokens must appear ONLY where a value should be injected -- never
+# in comments (the stage-command token expands to multiple lines).
+#
+set -euo pipefail
+
+if [ -z "${MARTIAN_BATCH_WORKER:-}" ]; then
+    # ---------------------------------------------------------------------
+    # Head node: submit the job and echo ONLY the jobId on stdout. Martian
+    # parses stdout as the job id, so nothing else may be printed there.
+    # ---------------------------------------------------------------------
+    # Batch job names must match [A-Za-z0-9_-]{1,128}; fqnames contain dots.
+    JOB_NAME=$(printf '%s' "__MRO_JOB_NAME__" | tr -c 'A-Za-z0-9_-' '_' | cut -c1-128)
+
+    # The path/command tokens are substituted shell-quoted (right for a shell
+    # context, but they'd break a JSON string literal), so capture them into
+    # shell vars and interpolate via a heredoc to build valid JSON. The numeric
+    # tokens are substituted bare.
+    WORKDIR=__MRO_JOB_WORKDIR__
+    THREADS=__MRO_THREADS__
+    MEM_MB=__MRO_MEM_MB__
+
+    # Fargate only accepts a discrete set of (vCPU, memory) pairs, but Martian's
+    # resource planner is scheduler-agnostic and will hand us arbitrary values
+    # (e.g. 1 vCPU / 1024 MiB, which Fargate rejects). Snap UP to the smallest
+    # legal Fargate combo that still satisfies the request.
+    snap_fargate() {
+        local req_vcpu=$1 req_mem=$2 vcpu min max step mem
+        for vcpu in 1 2 4 8 16; do
+            [ "$vcpu" -lt "$req_vcpu" ] && continue
+            case $vcpu in
+                1)  min=2048;  max=8192;   step=1024 ;;
+                2)  min=4096;  max=16384;  step=1024 ;;
+                4)  min=8192;  max=30720;  step=1024 ;;
+                8)  min=16384; max=61440;  step=4096 ;;
+                16) min=32768; max=122880; step=8192 ;;
+            esac
+            mem=$req_mem
+            [ "$mem" -lt "$min" ] && mem=$min
+            if [ $((mem % step)) -ne 0 ]; then mem=$(( (mem / step + 1) * step )); fi
+            if [ "$mem" -le "$max" ]; then echo "$vcpu $mem"; return 0; fi
+        done
+        echo "request vcpu=$req_vcpu mem=${req_mem}MiB exceeds Fargate max (16 vCPU / 120 GiB)" >&2
+        return 1
+    }
+    # Abort if snap_fargate fails (it prints the reason to stderr).
+    if ! _combo=$(snap_fargate "$THREADS" "$MEM_MB"); then
+        exit 1
+    fi
+    read -r FVCPU FMEM <<< "$_combo"
+
+    # Martian wrote THIS rendered script to the chunk's metadata dir as
+    # `_jobscript` (metadata files are `_`-prefixed and sit in the parent of
+    # the `files/` workdir). That is the file the container must re-run.
+    JOBSCRIPT="$(dirname "$WORKDIR")/_jobscript"
+    # JSON-escape the path (backslash, then double-quote) before embedding it.
+    JS=${JOBSCRIPT//\\/\\\\}; JS=${JS//\"/\\\"}
+    OVERRIDES=$(cat <<EOF
+{
+    "command": ["bash", "${JS}"],
+    "environment": [{"name": "MARTIAN_BATCH_WORKER", "value": "1"}],
+    "resourceRequirements": [
+        {"type": "VCPU",   "value": "${FVCPU}"},
+        {"type": "MEMORY", "value": "${FMEM}"}
+    ]
+}
+EOF
+)
+
+    # Martian captures this command's COMBINED stdout+stderr and treats it as
+    # the job id only if it is a single whitespace-free token. So on success we
+    # must emit ONLY the job id (any `aws` stderr warning would corrupt it and
+    # silently disable hard-death/queue tracking). Capture stderr separately and
+    # surface it only on failure.
+    ERRF=$(mktemp)
+    trap 'rm -f "$ERRF"' EXIT
+    if JOBID=$(aws batch submit-job \
+            --job-name "$JOB_NAME" \
+            --job-queue "$MRO_BATCH_QUEUE" \
+            --job-definition "$MRO_BATCH_JOBDEF" \
+            --container-overrides "$OVERRIDES" \
+            --query jobId --output text 2>"$ERRF"); then
+        printf '%s' "$JOBID"
+    else
+        rc=$?
+        echo "aws batch submit-job failed (exit $rc):" >&2
+        cat "$ERRF" >&2
+        exit "$rc"
+    fi
+else
+    # ---------------------------------------------------------------------
+    # Inside the Batch container: run the stage. Redirect to the metadata
+    # stdout/stderr files (on the shared FS) that Martian collects, mirroring
+    # what #SBATCH -o/-e do for Slurm.
+    # ---------------------------------------------------------------------
+    __MRO_CMD__ > __MRO_STDOUT__ 2> __MRO_STDERR__
+fi
