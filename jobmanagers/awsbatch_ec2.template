@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+#
+# AWS Batch (EC2) job manager for Martian. See awsbatch_ec2.template.example for
+# setup, the MRO_BATCH_* environment variables, and per-stage routing.
+#
+# Same self-dispatching design as awsbatch_fargate.template, but for EC2-backed
+# Batch: no Fargate vCPU/memory combo shim (EC2 takes raw values and bin-packs
+# onto best-fit instances), plus GPU support and per-stage routing to spot vs
+# on-demand (and cpu vs gpu) queues via Martian's "special resources" -- a stage
+# sets `using (special = "NAME")` and mrp is launched with
+# MRO_JOBRESOURCES="NAME:VALUE;..." whose VALUE (comma-separated tokens such as
+# gpu=N | gpu | ondemand) is substituted into RES_SPEC below.
+#
+# NOTE: Martian renders by blind string substitution; keep MRO placeholder
+# tokens out of comments (a real token in a comment would be substituted or its
+# whole line deleted). The submit command must print ONLY the jobId on success.
+#
+set -euo pipefail
+
+if [ -z "${MARTIAN_BATCH_WORKER:-}" ]; then
+    JOB_NAME=$(printf '%s' "__MRO_JOB_NAME__" | tr -c 'A-Za-z0-9_-' '_' | cut -c1-128)
+    WORKDIR=__MRO_JOB_WORKDIR__
+    THREADS=__MRO_THREADS__
+    MEM_MB=__MRO_MEM_MB__
+
+    # Per-stage routing hints. Empty unless the stage set a `special` mapped via
+    # MRO_JOBRESOURCES. The first (token-free) line is the default and survives
+    # Martian's removal of the second line when the value is empty.
+    RES_SPEC=""
+    # Single-quote the injected value so shell-active characters ($ ` " \) in a
+    # mapped resource string cannot expand or run a command at submit time (the
+    # value is substituted raw, unlike paths which Martian shell-quotes). A
+    # literal single quote would still break this line, but valid tokens
+    # (gpu=N, ondemand/spot, queue=/image=/jobdef=<AWS name>) never contain one.
+    RES_SPEC='__MRO_RESOURCES__'
+
+    GPUS=0        # gpu=N | gpu     -> N GPUs (default 0 = CPU)
+    ONDEMAND=0    # ondemand | spot -> capacity (default 0 = spot)
+    QNAME=""      # queue=NAME      -> explicit queue (overrides derivation)
+    JDNAME=""     # image=NAME | jobdef=NAME -> explicit job definition
+    # Tolerate spaces a user may add for readability (e.g. "gpu=1, ondemand");
+    # resource tokens never legitimately contain whitespace.
+    RES_SPEC="${RES_SPEC// /}"
+    IFS=',' read -ra _toks <<< "$RES_SPEC"
+    for t in "${_toks[@]:-}"; do
+        case "$t" in
+            gpu=*)    GPUS="${t#gpu=}" ;;
+            gpu)      GPUS=1 ;;
+            ondemand) ONDEMAND=1 ;;
+            spot)     ONDEMAND=0 ;;
+            queue=*)  QNAME="${t#queue=}"
+                      [ -n "$QNAME" ]  || { echo "awsbatch_ec2: empty queue= token in resources '$RES_SPEC'" >&2; exit 1; } ;;
+            image=*)  JDNAME="${t#image=}"
+                      [ -n "$JDNAME" ] || { echo "awsbatch_ec2: empty image= token in resources '$RES_SPEC'" >&2; exit 1; } ;;
+            jobdef=*) JDNAME="${t#jobdef=}"
+                      [ -n "$JDNAME" ] || { echo "awsbatch_ec2: empty jobdef= token in resources '$RES_SPEC'" >&2; exit 1; } ;;
+            '')       ;;  # empty token (no special resources, or a trailing ',') -- ignore
+            *)        echo "awsbatch_ec2: unrecognized resource token '$t' in resources '$RES_SPEC'" >&2
+                      exit 1 ;;
+        esac
+    done
+
+    # GPUS must be a plain integer (it feeds the integer tests and the GPU
+    # resourceRequirement below); reject anything else.
+    case "$GPUS" in
+        '' | *[!0-9]*)
+            echo "awsbatch_ec2: invalid GPU count '$GPUS' in resources '$RES_SPEC'" >&2
+            exit 1 ;;
+    esac
+
+    # Resolve <PREFIX>_<NAME> from the environment, falling back to a default.
+    # NAME is upper-cased with non-alphanumerics mapped to '_', so
+    # queue=gpu-a100 -> $MRO_BATCH_QUEUE_GPU_A100 (escape hatch for any queue or
+    # job definition you provision, without changing this template).
+    envby() {
+        local prefix=$1 name=$2 default=$3 key var
+        # Upper-case + sanitize via tr (portable: avoids bash-4 ${x^^}, so an
+        # older bash -- e.g. macOS 3.2 on a Step-0 host -- still works).
+        key=$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9_' '_')
+        var="${prefix}_${key}"
+        printf '%s' "${!var:-$default}"
+    }
+
+    # Queue: explicit queue= wins; otherwise derive from gpu + spot/on-demand.
+    if [ -n "$QNAME" ]; then
+        # An explicit queue=NAME must resolve to a provisioned var -- no silent
+        # fall back to the CPU default (which would e.g. misroute a GPU stage).
+        QUEUE=$(envby MRO_BATCH_QUEUE "$QNAME" "")
+        [ -n "$QUEUE" ] || { echo "awsbatch_ec2: queue=$QNAME requested but \$MRO_BATCH_QUEUE_<NAME> is not set" >&2; exit 1; }
+    elif [ "$GPUS" -gt 0 ] && [ "$ONDEMAND" -eq 1 ]; then
+        QUEUE="${MRO_BATCH_QUEUE_GPU_OD:-${MRO_BATCH_QUEUE_GPU:-}}"
+    elif [ "$GPUS" -gt 0 ]; then
+        QUEUE="${MRO_BATCH_QUEUE_GPU:-}"
+    elif [ "$ONDEMAND" -eq 1 ]; then
+        QUEUE="${MRO_BATCH_QUEUE_OD:-$MRO_BATCH_QUEUE}"
+    else
+        QUEUE="$MRO_BATCH_QUEUE"
+    fi
+    # A GPU stage must land on a GPU queue. The derived GPU branches use only
+    # MRO_BATCH_QUEUE_GPU[_OD] (never the CPU default), and an explicit queue=
+    # errored above if unset, so an empty QUEUE here means no GPU queue was
+    # provisioned. A site with one GPU-capable queue sets MRO_BATCH_QUEUE_GPU to
+    # it (honored as non-empty), so unified queues still work.
+    if [ "$GPUS" -gt 0 ] && [ -z "$QUEUE" ]; then
+        echo "awsbatch_ec2: GPU stage (gpu=$GPUS) but no GPU queue set; export MRO_BATCH_QUEUE_GPU (or _GPU_OD), or pin with queue=NAME -- a GPU job on a GPU-less queue sits RUNNABLE forever" >&2
+        exit 1
+    fi
+
+    # Job definition (== container image + its CUDA/toolchain, since Batch cannot
+    # override the image at submit time): explicit image=/jobdef= wins; otherwise
+    # GPU stages use the GPU job def.
+    if [ -n "$JDNAME" ]; then
+        # As with queue=, an explicit image=/jobdef= must resolve to a
+        # provisioned var, not silently fall back to the default job definition.
+        JOBDEF=$(envby MRO_BATCH_JOBDEF "$JDNAME" "")
+        [ -n "$JOBDEF" ] || { echo "awsbatch_ec2: image=/jobdef=$JDNAME requested but \$MRO_BATCH_JOBDEF_<NAME> is not set" >&2; exit 1; }
+    elif [ "$GPUS" -gt 0 ]; then
+        JOBDEF="${MRO_BATCH_JOBDEF_GPU:-$MRO_BATCH_JOBDEF}"
+    else
+        JOBDEF="$MRO_BATCH_JOBDEF"
+    fi
+
+    # resourceRequirements: VCPU + MEMORY always; GPU when requested. EC2 Batch
+    # takes these raw (no Fargate combo grid) and finds a fitting instance.
+    RR="{\"type\":\"VCPU\",\"value\":\"$THREADS\"},{\"type\":\"MEMORY\",\"value\":\"$MEM_MB\"}"
+    if [ "$GPUS" -gt 0 ]; then
+        RR="$RR,{\"type\":\"GPU\",\"value\":\"$GPUS\"}"
+    fi
+
+    JOBSCRIPT="$(dirname "$WORKDIR")/_jobscript"
+    # JSON-escape the path (backslash, then double-quote) before embedding it.
+    JS=${JOBSCRIPT//\\/\\\\}; JS=${JS//\"/\\\"}
+    OVERRIDES="{\"command\":[\"bash\",\"$JS\"],\"environment\":[{\"name\":\"MARTIAN_BATCH_WORKER\",\"value\":\"1\"}],\"resourceRequirements\":[$RR]}"
+
+    # Submit with bounded exponential backoff on TRANSIENT AWS errors
+    # (throttling, rate limits, 5xx, connectivity). Permanent errors (bad queue,
+    # auth, validation) fail fast -- retrying them only burns the stage's retry
+    # budget. On success emit ONLY the jobId; on give-up exit non-zero so mrp
+    # records the failure and applies its own stage-level retry. Override the
+    # attempt count with MRO_BATCH_SUBMIT_RETRIES (default 5; delays 1,2,4,8s).
+    ERRF=$(mktemp)
+    trap 'rm -f "$ERRF"' EXIT
+    SUBMIT_TRIES="${MRO_BATCH_SUBMIT_RETRIES:-5}"
+    case "$SUBMIT_TRIES" in
+        '' | *[!0-9]*)
+            echo "awsbatch: MRO_BATCH_SUBMIT_RETRIES must be a non-negative integer, got '$SUBMIT_TRIES'" >&2
+            exit 1 ;;
+    esac
+    if [ "$SUBMIT_TRIES" -gt 20 ]; then
+        echo "awsbatch: MRO_BATCH_SUBMIT_RETRIES capped at 20; got '$SUBMIT_TRIES'" >&2
+        exit 1
+    fi
+    attempt=0
+    while :; do
+        JOBID=$(aws batch submit-job \
+                --job-name "$JOB_NAME" \
+                --job-queue "$QUEUE" \
+                --job-definition "$JOBDEF" \
+                --container-overrides "$OVERRIDES" \
+                --query jobId --output text 2>"$ERRF") && { printf '%s' "$JOBID"; break; }
+        rc=$?
+        attempt=$((attempt + 1))
+        # Give up on a permanent error, or once retries are exhausted. NOTE: stay
+        # silent on stdout/stderr while retrying -- mrp captures this command's
+        # COMBINED output and records the jobid only if it is a lone whitespace-
+        # free token, so progress chatter here would corrupt jobid capture on a
+        # submit that eventually succeeds and silently disable queue tracking.
+        # Diagnostics are emitted only on final give-up (a non-zero exit, where
+        # mrp records the whole blob as the stage error).
+        if [ "$attempt" -ge "$SUBMIT_TRIES" ] || \
+           ! grep -qiE 'throttl|rate exceeded|toomanyrequests|requestlimitexceeded|serviceunavailable|service unavailable|internalfailure|internal error|timed out|timeout|could not connect|connection|temporarily' "$ERRF"; then
+            echo "aws batch submit-job failed (exit $rc) after $attempt attempt(s):" >&2
+            cat "$ERRF" >&2
+            exit "$rc"
+        fi
+        # Exponential backoff 1,2,4,8,16s capped at 30; guard the shift so a large
+        # MRO_BATCH_SUBMIT_RETRIES override can't overflow to a negative delay.
+        if [ "$attempt" -ge 6 ]; then delay=30; else delay=$((1 << (attempt - 1))); fi
+        sleep "$delay"
+    done
+else
+    __MRO_CMD__ > __MRO_STDOUT__ 2> __MRO_STDERR__
+fi

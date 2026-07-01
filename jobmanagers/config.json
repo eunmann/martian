@@ -93,6 +93,37 @@
           "cmd": "sh",
           "queue_query": "pid_query.sh",
           "queue_query_grace_secs": 1
+      },
+      "awsbatch_fargate": {
+          "cmd": "bash",
+          "queue_query": "awsbatch_queue.py",
+          "queue_query_grace_secs": 60,
+          "envs": [
+              {
+                  "name": "MRO_BATCH_QUEUE",
+                  "description": "AWS Batch job queue name or ARN"
+              },
+              {
+                  "name": "MRO_BATCH_JOBDEF",
+                  "description": "AWS Batch job definition name or ARN"
+              }
+          ]
+      },
+      "awsbatch_ec2": {
+          "cmd": "bash",
+          "queue_query": "awsbatch_queue.py",
+          "queue_query_grace_secs": 60,
+          "resopt": "__RESOURCES__",
+          "envs": [
+              {
+                  "name": "MRO_BATCH_QUEUE",
+                  "description": "default (CPU) AWS Batch job queue name or ARN"
+              },
+              {
+                  "name": "MRO_BATCH_JOBDEF",
+                  "description": "AWS Batch job definition name or ARN (EC2)"
+              }
+          ]
       }
   },
   "profiles": {
